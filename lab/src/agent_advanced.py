@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import CompactMemoryManager, UserProfileStore, estimate_tokens, extract_profile_updates
+from memory_store import (
+    PROFILE_FIELDS,
+    CompactMemoryManager,
+    UserProfileStore,
+    estimate_tokens,
+    extract_profile_updates,
+)
 from model_provider import build_chat_model
+
+
+_PROFILE_LINE = re.compile(r"^([a-z_]+):\s*(.*)$")
 
 
 @dataclass
@@ -15,12 +26,10 @@ class AgentContext:
 
 
 class AdvancedAgent:
-    """TODO CP3: implement Agent B / Advanced Agent.
+    """Offline agent with thread, persistent profile, and compact memory layers.
 
-    Required memory layers:
-    1. within-session memory
-    2. persistent `User.md`
-    3. compact memory for long threads
+    The optional live provider integration is deliberately separate from the
+    deterministic core used by the required benchmark.
     """
 
     def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
@@ -40,63 +49,126 @@ class AdvancedAgent:
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP3: route between offline mode and live mode.
+        """Return a response and update the token counters for this thread."""
+        if not self.force_offline and self.langchain_agent is not None:
+            result = self.langchain_agent.invoke(
+                {"messages": [{"role": "user", "content": message}]}
+            )
+            content = (
+                result.get("messages", [])[-1].content
+                if isinstance(result, dict)
+                else getattr(result, "content", str(result))
+            )
+            response = str(content)
+            prompt_tokens = estimate_tokens(message)
+            self.thread_tokens[thread_id] = self.token_usage(thread_id) + (
+                estimate_tokens(message) + estimate_tokens(response)
+            )
+            self.thread_prompt_tokens[thread_id] = (
+                self.prompt_token_usage(thread_id) + prompt_tokens
+            )
+            return {"response": response, "mode": "live", "prompt_tokens": prompt_tokens}
 
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        return self._reply_offline(user_id, thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        raise NotImplementedError
+        return self.thread_tokens.get(thread_id, 0)
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        raise NotImplementedError
+        return self.thread_prompt_tokens.get(thread_id, 0)
 
     def memory_file_size(self, user_id: str) -> int:
-        raise NotImplementedError
+        return self.profile_store.file_size(user_id)
 
     def compaction_count(self, thread_id: str) -> int:
-        raise NotImplementedError
+        return self.compact_memory.compaction_count(thread_id)
 
     def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP3: implement the deterministic advanced path.
+        updates = extract_profile_updates(message)
+        if updates:
+            self._update_profile(user_id, updates)
 
-        Pseudocode:
-        1. Extract stable profile facts from the incoming message.
-        2. Persist those facts into `User.md`.
-        3. Append the message into compact memory.
-        4. Estimate prompt-context load from `User.md` + summary + recent messages.
-        5. Generate a response that can answer long-term recall questions.
-        6. Append the assistant reply and update token counters.
-        """
+        self.compact_memory.append(thread_id, "user", message)
+        prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
+        response = self._offline_response(user_id, thread_id, message)
+        self.compact_memory.append(thread_id, "assistant", response)
 
-        raise NotImplementedError
+        self.thread_tokens[thread_id] = self.token_usage(thread_id) + (
+            estimate_tokens(message) + estimate_tokens(response)
+        )
+        self.thread_prompt_tokens[thread_id] = (
+            self.prompt_token_usage(thread_id) + prompt_tokens
+        )
+        return {"response": response, "mode": "offline", "prompt_tokens": prompt_tokens}
 
     def _estimate_prompt_context_tokens(self, user_id: str, thread_id: str) -> int:
-        """TODO CP3: estimate the context carried into one turn.
-
-        Hint:
-        - Include `User.md`
-        - Include compact summary text
-        - Include recent kept messages
-        """
-
-        raise NotImplementedError
+        """Estimate the profile and compact thread context used for this turn."""
+        profile = self.profile_store.read_text(user_id)
+        context = self.compact_memory.context(thread_id)
+        summary = str(context["summary"])
+        messages = context["messages"]
+        message_text = "\n".join(item["content"] for item in messages)
+        return estimate_tokens("\n".join(part for part in (profile, summary, message_text) if part))
 
     def _offline_response(self, user_id: str, thread_id: str, message: str) -> str:
-        """TODO CP3: return a deterministic answer using persisted memory.
+        """Answer from persisted profile facts without access to benchmark labels."""
+        facts = self._profile_facts(user_id)
+        if not facts:
+            return "Mình chưa có thông tin ổn định nào về bạn."
 
-        Make sure the advanced agent can answer questions like:
-        - "Mình tên gì?"
-        - "Hiện tại mình làm nghề gì?"
-        - "Nhắc lại style trả lời mình thích"
-        - questions in the long stress dataset
-        """
+        normalized = unicodedata.normalize("NFC", message).casefold()
+        selected: list[str] = []
+        cues = {
+            "name": ("tên", "là ai"),
+            "location": ("ở đâu", "nơi ở", "đang sống", "đang ở", " ở "),
+            "profession": ("nghề", "công việc", "làm gì", "chức danh"),
+            "response_style": ("style", "phong cách", "kiểu trả lời", "trả lời", "giải thích", "bullet", "trade-off"),
+            "interests": ("quan tâm", "thích gì", "mối quan tâm", "ai không"),
+            "favorite_drink": ("đồ uống", "uống gì"),
+            "favorite_food": ("món ăn", "ăn gì"),
+            "pet": ("thú cưng", "nuôi con gì", "nuôi gì"),
+        }
+        for key, key_cues in cues.items():
+            if key in facts and any(cue in normalized for cue in key_cues):
+                selected.append(key)
 
-        raise NotImplementedError
+        if not selected:
+            selected = list(facts)
+        return " ".join(f"{PROFILE_FIELDS[key]}: {facts[key]}." for key in selected)
+
+    def _profile_facts(self, user_id: str) -> dict[str, str]:
+        facts: dict[str, str] = {}
+        for line in self.profile_store.read_text(user_id).splitlines():
+            match = _PROFILE_LINE.match(line)
+            if match and match.group(1) in PROFILE_FIELDS and match.group(2).strip():
+                facts[match.group(1)] = match.group(2).strip()
+        return facts
+
+    def _update_profile(self, user_id: str, updates: dict[str, str]) -> None:
+        content = self.profile_store.read_text(user_id)
+        facts = self._profile_facts(user_id)
+        if "response_style" in updates and "response_style" in facts:
+            previous = facts["response_style"]
+            current = updates["response_style"]
+            if (
+                previous.casefold() not in current.casefold()
+                and current.casefold() not in previous.casefold()
+            ):
+                updates = {
+                    **updates,
+                    "response_style": f"{previous}; {current}",
+                }
+        facts.update(updates)
+        unknown_lines = [
+            line
+            for line in content.splitlines()
+            if not (
+                (match := _PROFILE_LINE.match(line))
+                and match.group(1) in PROFILE_FIELDS
+            )
+        ]
+        lines = [*unknown_lines, *(f"{key}: {value}" for key, value in facts.items())]
+        self.profile_store.write_text(user_id, "\n".join(lines))
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
